@@ -75,6 +75,23 @@ class Webservices
     }
 
     /**
+     * Get the authorizer acronym for a state of origin and document model
+     * @param string $sigla
+     * @param int $modelo
+     * @return string
+     * @throws \RuntimeException
+     */
+    public static function getAuth($sigla, $modelo)
+    {
+        $autfile = realpath(__DIR__ . '/../../storage/autorizadores.json');
+        $autorizadores = json_decode(file_get_contents($autfile), true);
+        if (!key_exists($sigla, $autorizadores[$modelo])) {
+            throw new \RuntimeException("Nao existe autorizador [$sigla] para os webservices do modelo [$modelo]");
+        }
+        return $autorizadores[$modelo][$sigla];
+    }
+
+    /**
      * Return WS parameters in a stdClass
      * @param string $xml
      * @return \stdClass

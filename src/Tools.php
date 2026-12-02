@@ -16,10 +16,12 @@
 
 namespace NFePHP\NFe;
 
+use NFePHP\Common\DOMImproved;
 use NFePHP\Common\Strings;
 use NFePHP\Common\Signer;
 use NFePHP\Common\UFList;
 use NFePHP\NFe\Common\Tools as ToolsCommon;
+use NFePHP\NFe\Common\Webservices;
 use RuntimeException;
 use InvalidArgumentException;
 
@@ -40,6 +42,8 @@ class Tools extends ToolsCommon
     const EVT_PRORROGACAO_2 = 111501;
     const EVT_CANCELA_PRORROGACAO_1 = 111502;
     const EVT_CANCELA_PRORROGACAO_2 = 111503;
+    const EVT_CONCILIACAO = 110750; //ECONF - NT 2024.002
+    const EVT_CANCELA_CONCILIACAO = 110751; //cancelamento do ECONF - NT 2024.002
 
     /**
      * Request authorization to issue NFe in batch with one or more documents
@@ -722,6 +726,72 @@ class Tools extends ToolsCommon
     }
 
     /**
+     * Send event of financial reconciliation (ECONF) or its cancellation
+     * NT 2024.002 v1.00 - eventos 110750 e 110751
+     *
+     * $std->chNFe       string  chave de acesso (44 digitos)
+     * $std->nSeqEvento  int     sequencial do evento
+     * $std->verAplic    string  versao da aplicacao (opcional, usa $this->verAplic)
+     * $std->detPag      array   lista (1 a 100) de stdClass com indPag, tPag, xPag, vPag, dPag,
+     *                           CNPJPag, UFPag, CNPJIF, tBand, cAut, CNPJReceb e UFReceb
+     * $std->cancelar    bool    true para cancelar um ECONF anterior
+     * $std->protocolo   string  protocolo do ECONF a cancelar (obrigatorio se cancelar)
+     *
+     * @param \stdClass $std
+     * @return string
+     * @throws InvalidArgumentException
+     */
+    public function sefazConciliacao(\stdClass $std)
+    {
+        if (empty($std->chNFe) || !isset($std->nSeqEvento)) {
+            throw new InvalidArgumentException('Conciliacao: chNFe e nSeqEvento sao obrigatorios!');
+        }
+        if (empty($std->verAplic) && !empty($this->verAplic)) {
+            $std->verAplic = $this->verAplic;
+        }
+        if (empty($std->verAplic)) {
+            throw new InvalidArgumentException('Conciliacao: verAplic e obrigatorio!');
+        }
+        $cancelar = !empty($std->cancelar) ? $std->cancelar : false;
+        if (!$cancelar) {
+            if (empty($std->detPag) || !is_array($std->detPag) || count($std->detPag) > 100) {
+                throw new InvalidArgumentException('Conciliacao: informe de 1 a 100 itens em detPag!');
+            }
+            $tpEvento = self::EVT_CONCILIACAO;
+            $tagAdic = "<verAplic>{$std->verAplic}</verAplic>";
+            foreach ($std->detPag as $pag) {
+                $tagAdic .= $this->tagdetPag($pag);
+            }
+        } else {
+            if (empty($std->protocolo)) {
+                throw new InvalidArgumentException(
+                    'Conciliacao: o protocolo do evento a ser cancelado e obrigatorio!'
+                );
+            }
+            $tpEvento = self::EVT_CANCELA_CONCILIACAO;
+            $tagAdic = "<verAplic>{$std->verAplic}</verAplic>"
+                . "<nProtEvento>{$std->protocolo}</nProtEvento>";
+        }
+        /*
+         * NT 2024.002 v1.00, comentario P08 do elemento cOrgao:
+         * NF-e (mod 55) usa sempre a SVRS;
+         * NFC-e (mod 65) usa o webservice normal de eventos da UF.
+         */
+        if ((int) $this->modelo === 55) {
+            $uf = 'SVRS';
+        } else {
+            $uf = Webservices::getAuth($this->config->siglaUF, (int) $this->modelo);
+        }
+        return $this->sefazEvento(
+            $uf,
+            $std->chNFe,
+            $tpEvento,
+            $std->nSeqEvento,
+            $tagAdic
+        );
+    }
+
+    /**
      * Send event to SEFAZ in batch
      * @param string $uf
      * @param \stdClass $std
@@ -921,6 +991,8 @@ class Tools extends ToolsCommon
             self::EVT_CANCELA_PRORROGACAO_1 => ['versao' => '1.00', 'nome' => 'envRemIndus'],
             self::EVT_CANCELA_PRORROGACAO_2 => ['versao' => '1.00', 'nome' => 'envRemIndus'],
             self::EVT_EPEC => ['versao' => '1.00', 'nome' => 'envEPEC'],
+            self::EVT_CONCILIACAO => ['versao' => '1.00', 'nome' => 'envEventoEConf'],
+            self::EVT_CANCELA_CONCILIACAO => ['versao' => '1.00', 'nome' => 'envEventoCancEConf'],
         ];
         $verEvento = $this->urlVersion;
         if (!empty($eventos[$tpEvento])) {
@@ -938,7 +1010,15 @@ class Tools extends ToolsCommon
         $dhEvento = $dt->format('Y-m-d\TH:i:sP');
         $sSeqEvento = str_pad($nSeqEvento, 2, "0", STR_PAD_LEFT);
         $eventId = "ID" . $tpEvento . $chave . $sSeqEvento;
-        $cOrgao = UFList::getCodeByUF($uf);
+        //NT 2024.002 v1.00, comentario P08 do elemento cOrgao: eventos da SVRS usam 92
+        if (
+            $uf === 'SVRS'
+            && in_array($tpEvento, [self::EVT_CONCILIACAO, self::EVT_CANCELA_CONCILIACAO])
+        ) {
+            $cOrgao = 92;
+        } else {
+            $cOrgao = UFList::getCodeByUF($uf);
+        }
         $request = "<evento xmlns=\"$this->urlPortal\" versao=\"$this->urlVersion\">"
             . "<infEvento Id=\"$eventId\">"
             . "<cOrgao>$cOrgao</cOrgao>"
@@ -1163,6 +1243,14 @@ class Tools extends ToolsCommon
                 $std->alias = 'EPEC';
                 $std->desc = 'EPEC';
                 break;
+            case self::EVT_CONCILIACAO:
+                $std->alias = 'EventoEConf';
+                $std->desc = 'ECONF';
+                break;
+            case self::EVT_CANCELA_CONCILIACAO:
+                $std->alias = 'EventoCancEConf';
+                $std->desc = 'Cancelamento Conciliação Financeira';
+                break;
             case self::EVT_COMPROVANTE_ENTREGA:
                 $std->alias = 'CompEntrega';
                 $std->desc = 'Comprovante de Entrega da NF-e';
@@ -1212,5 +1300,49 @@ class Tools extends ToolsCommon
                 throw new RuntimeException($msg);
         }
         return $std;
+    }
+
+    /**
+     * Build the detPag node of the ECONF event (NT 2024.002), in XSD order
+     * @param \stdClass $pag
+     * @return string
+     * @throws InvalidArgumentException
+     */
+    private function tagdetPag(\stdClass $pag)
+    {
+        $dom = new DOMImproved('1.0', 'UTF-8');
+        $dom->preserveWhiteSpace = false;
+        $dom->formatOutput = false;
+        $node = $dom->createElement('detPag');
+        $dom->addChild($node, 'indPag', isset($pag->indPag) ? $pag->indPag : null, false);
+        $dom->addChild($node, 'tPag', isset($pag->tPag) ? $pag->tPag : '', true);
+        $dom->addChild(
+            $node,
+            'xPag',
+            !empty($pag->xPag) ? Strings::replaceUnacceptableCharacters($pag->xPag) : null,
+            false
+        );
+        $dom->addChild(
+            $node,
+            'vPag',
+            isset($pag->vPag) ? number_format((float) $pag->vPag, 2, '.', '') : '',
+            true
+        );
+        $dom->addChild($node, 'dPag', isset($pag->dPag) ? $pag->dPag : '', true);
+        if (!empty($pag->CNPJPag) && !empty($pag->UFPag)) {
+            $dom->addChild($node, 'CNPJPag', $pag->CNPJPag, true);
+            $dom->addChild($node, 'UFPag', $pag->UFPag, true);
+            $dom->addChild($node, 'CNPJIF', isset($pag->CNPJIF) ? $pag->CNPJIF : null, false);
+        }
+        $dom->addChild($node, 'tBand', isset($pag->tBand) ? $pag->tBand : null, false);
+        $dom->addChild($node, 'cAut', isset($pag->cAut) ? $pag->cAut : null, false);
+        if (!empty($pag->CNPJReceb) && !empty($pag->UFReceb)) {
+            $dom->addChild($node, 'CNPJReceb', $pag->CNPJReceb, true);
+            $dom->addChild($node, 'UFReceb', $pag->UFReceb, true);
+        }
+        if (!empty($dom->errors)) {
+            throw new InvalidArgumentException('Conciliacao detPag: ' . implode(' ', $dom->errors));
+        }
+        return $dom->saveXML($node);
     }
 }
